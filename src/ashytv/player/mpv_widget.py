@@ -127,6 +127,9 @@ class MpvWidget(Gtk.GLArea):
         self._render_pending = False
         self._last_time_emit = 0.0
         self._terminated = False
+        # Generation of the file whose video was switched off while the widget
+        # has no GL context.
+        self._parked: int | None = None
 
         self._mpv.register_event_callback(self._on_mpv_event)
         for prop in ("pause", "paused-for-cache", "duration"):
@@ -150,29 +153,42 @@ class MpvWidget(Gtk.GLArea):
             opengl_init_params={"get_proc_address": _PROC_ADDRESS_CB},
         )
         self._ctx.update_cb = self._on_mpv_update
-        if self._state in ("playing", "paused", "buffering"):
-            # Re-created context (e.g. moved to the mini player): mpv dropped
-            # its video output with the old one, so bring the video track back.
-            GLib.idle_add(self._reload_video)
+        if self._parked is not None:
+            GLib.idle_add(self._restore_video)
 
-    def _reload_video(self) -> bool:
+    def _restore_video(self) -> bool:
+        if self._parked is None or self._ctx is None or self._terminated:
+            return GLib.SOURCE_REMOVE  # gone again: the next realize restores it
+        generation, self._parked = self._parked, None
+        position = self._mpv.time_pos
+        self._mpv.vid = "auto"
+        if generation != self._generation:
+            return GLib.SOURCE_REMOVE  # another file since: its own start position
+        # Seek exactly to the current position so the new decoder starts from the
+        # keyframe still in the timeshift cache instead of waiting for the next
+        # one; past the cache, a live stream would be reopened.
+        if position is None or (self._duration == 0 and position > self.seekable_end):
+            return GLib.SOURCE_REMOVE
         try:
-            track = self._mpv.vid
-            if track in (None, False, "no"):
-                track = "auto"
-            self._mpv.vid = "no"
-            self._mpv.vid = track
-        except Exception:  # no video track: nothing to restore
-            pass
+            self._mpv.command("seek", position, "absolute+exact")
+        except SystemError:
+            pass  # the file ended meanwhile
         return GLib.SOURCE_REMOVE
 
     def _on_unrealize(self, _area) -> None:
         # Only frees the render context: the widget may be realized again
         # (e.g. when moving to the mini player window). mpv stays alive.
-        if self._ctx is not None:
-            self.make_current()
-            self._ctx.free()
-            self._ctx = None
+        if self._ctx is None:
+            return
+        # Video off before its output goes: an output that fails under mpv is
+        # not brought back, and a live stream would keep only its sound.
+        playing = self._state in ("loading", "playing", "paused", "buffering")
+        if playing and self._mpv.vid not in (None, False, "no"):
+            self._parked = self._generation
+            self._mpv.vid = "no"
+        self.make_current()
+        self._ctx.free()
+        self._ctx = None
 
     def terminate(self) -> None:
         """Shut down mpv (call when closing the app)."""
@@ -313,6 +329,9 @@ class MpvWidget(Gtk.GLArea):
             options["referrer"] = referrer
         self._duration = 0.0
         self._generation += 1
+        if self._parked is not None and self._ctx is not None:
+            self._parked = None  # the old file's position means nothing here
+            self._mpv.vid = "auto"
         self._set_state("loading")
         self._mpv.loadfile(url, "replace", **options)
         self._mpv.pause = False
